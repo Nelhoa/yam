@@ -205,9 +205,6 @@
 		transform-box: fill-box;
 		transform-origin: 50% 100%;
 	}
-	.idle .body {
-		animation: float 3.2s ease-in-out infinite;
-	}
 	.happy .body {
 		animation: bounce 0.7s ease-in-out infinite;
 	}
@@ -248,15 +245,6 @@
 		animation: sweat 1.5s ease-in infinite;
 	}
 
-	@keyframes float {
-		0%,
-		100% {
-			transform: translateY(0);
-		}
-		50% {
-			transform: translateY(-3%);
-		}
-	}
 	@keyframes bounce {
 		0%,
 		100% {

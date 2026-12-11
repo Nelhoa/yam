@@ -1,4 +1,4 @@
-import type { TvCell, TvPlayer } from './tv-cast';
+import type { TvCell, TvPlayer, TvSelected } from './tv-cast';
 import { diffStates, eventDuration, type TvGame } from './tv-events';
 
 /**
@@ -94,6 +94,17 @@ function buildGame(sheets: Slot[][]): TvGame {
 	};
 }
 
+/** Position d'une case de la feuille dans la grille : 6 nombres, puis Plus/Moins, puis le reste */
+function locate(player: number, slot: number): TvSelected {
+	const playerId = player + 1;
+	if (slot < 6) return { playerId, group: 0, cell: slot };
+	if (slot < 8) return { playerId, group: 1, cell: slot - 6 };
+	return { playerId, group: 2, cell: slot - 8 };
+}
+
+/** Temps pendant lequel la case reste ouverte avant que le score tombe */
+const PICK_MS = 1800;
+
 /** Lance la démo en boucle. Retourne la fonction d'arrêt. */
 export function createDemo(onState: (game: TvGame | null) => void) {
 	let timer: ReturnType<typeof setTimeout>;
@@ -110,14 +121,18 @@ export function createDemo(onState: (game: TvGame | null) => void) {
 			const move = MOVES[step++];
 			if (!move) return run();
 			const [player, slot, score] = move;
-			const sheet = sheets[player];
-			if (sheet) sheet[slot] = score;
-			const updated = buildGame(sheets);
-			// On attend la fin des animations de ce coup avant de jouer le suivant
-			const wait = diffStates(game, updated).reduce((ms, e) => ms + eventDuration(e) + 450, 1800);
-			game = updated;
-			onState(game);
-			timer = setTimeout(next, step >= MOVES.length ? wait + 6000 : wait);
+			// Comme sur le téléphone : le marqueur ouvre d'abord la case, puis choisit le score
+			onState({ ...game, selected: locate(player, slot) });
+			timer = setTimeout(() => {
+				const sheet = sheets[player];
+				if (sheet) sheet[slot] = score;
+				const updated = buildGame(sheets);
+				// On attend la fin des animations de ce coup avant de jouer le suivant
+				const wait = diffStates(game, updated).reduce((ms, e) => ms + eventDuration(e) + 450, 1800);
+				game = updated;
+				onState(game);
+				timer = setTimeout(next, step >= MOVES.length ? wait + 6000 : wait);
+			}, PICK_MS);
 		};
 		timer = setTimeout(next, 3500);
 	}

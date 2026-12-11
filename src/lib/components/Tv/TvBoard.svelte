@@ -5,15 +5,24 @@
 	import PlayerChip from './PlayerChip.svelte';
 	import TvScore from './TvScore.svelte';
 
-	/** La feuille de score : une colonne par joueur, toutes les lignes visibles sans scroll. */
+	/**
+	 * La feuille de score : une colonne par joueur, toutes les lignes visibles sans scroll.
+	 * Elle prend toute la hauteur de l'écran ; les colonnes restent serrées pour que les scores
+	 * d'une même ligne se lisent d'un coup d'œil.
+	 */
 	export let game: TvGame;
 	export let ranking: Ranked[];
 	export let colors: Record<number, string>;
 	/** Cases qui viennent d'être jouées (clé « joueur:groupe:ligne ») → note du coup */
 	export let recent: Record<string, Mood> = {};
+	/** Hauteur disponible et largeur maximale, en vh */
+	export let heightVh = 94;
+	export let maxWidthVh = 105;
 
 	/** Hauteur d'une ligne de sous-total par rapport à une ligne normale */
-	const SUB = 0.72;
+	const SUB = 0.62;
+	/** Hauteur de l'en-tête (jeton, prénom, total), en vh */
+	const HEAD = 13.5;
 
 	type Row =
 		| { kind: 'cell'; g: number; r: number; name: string; zebra: number }
@@ -24,11 +33,21 @@
 		{ kind: 'sub', g, name: group.name }
 	]);
 	$: cellRows = rows.filter((row) => row.kind === 'cell').length;
-	// Les lignes se partagent la hauteur disponible ; le texte grossit quand il y a moins de lignes
-	$: rowVh = Math.min(5.2, 68 / (cellRows + (rows.length - cellRows) * SUB));
 	$: template = rows
 		.map((row) => (row.kind === 'cell' ? 'minmax(0, 1fr)' : `minmax(0, ${SUB}fr)`))
 		.join(' ');
+
+	// Les lignes se partagent la hauteur ; le texte grossit avec elles, jusqu'à une limite
+	$: rowVh = (heightVh - HEAD - 0.5) / (cellRows + (rows.length - cellRows) * SUB);
+	$: textVh = Math.min(rowVh, 5.6);
+	// Colonnes : juste la place d'un score, rétrécies s'il y a beaucoup de joueurs
+	$: longest = Math.max(6, ...rows.map((row) => row.name.length));
+	$: labelVh = longest * textVh * 0.56 * 0.6 + 4;
+	$: count = Math.max(1, game.players.length);
+	$: colVh = Math.max(7, Math.min(Math.max(10, textVh * 2.4), (maxWidthVh - labelVh) / count));
+
+	// Case ouverte sur le téléphone du marqueur : entourée, avec sa ligne et sa colonne éclairées
+	$: picked = game.selected;
 
 	$: rankOf = new Map(ranking.map((p) => [p.id, p.rank]));
 	$: leaderScore = ranking[0]?.score ?? 0;
@@ -41,44 +60,56 @@
 	$: turns =
 		game.players[0]?.groups.flatMap((group) => group.cells).filter((c) => c.editable).length ?? 0;
 	$: turn = Math.min(turns, Math.min(...played) + 1);
-	$: over = turns > 0 && played.every((count) => count >= turns);
+	$: over = turns > 0 && played.every((n) => n >= turns);
 </script>
 
 <div
 	class="board"
-	style="--row: {rowVh}vh; grid-template-columns: minmax(0, 1.35fr) repeat({game.players
-		.length}, minmax(0, 1fr)); grid-template-rows: auto {template};"
+	style="--num: {textVh * 0.68}vh; --lab: {textVh * 0.56}vh; --dot: {textVh *
+		0.18}vh; grid-template-columns: max-content repeat({count}, {colVh}vh); grid-template-rows: {HEAD}vh {template};"
 >
 	<div class="corner">
 		<span class="k">{over ? 'Partie' : 'Tour'}</span>
 		<span class="v">{over ? 'terminée' : `${turn}/${turns}`}</span>
 	</div>
 	{#each game.players as player (player.id)}
-		{@const lead = isLeader(player.score)}
-		<div class="head" class:lead>
-			{#if lead}<span class="crown">👑</span>{/if}
+		<div
+			class="head"
+			class:lead={isLeader(player.score)}
+			class:cross={picked?.playerId === player.id}
+		>
 			<span class="token">
-				<PlayerChip name={player.name} color={colors[player.id] ?? '#888'} size="4.4vh" />
+				<PlayerChip
+					name={player.name}
+					color={colors[player.id] ?? '#888'}
+					size="{Math.min(4.6, colVh * 0.42)}vh"
+				/>
 				<span class="rank">{rankOf.get(player.id) ?? ''}</span>
 			</span>
-			<span class="name">{player.name}</span>
-			<span class="total"><TvScore value={player.score} delta /></span>
+			<span class="name" style="font-size: {Math.min(2.1, colVh * 0.2)}vh;">{player.name}</span>
+			<span class="total" style="font-size: {Math.min(3.6, colVh * 0.32)}vh;">
+				<TvScore value={player.score} delta />
+			</span>
 		</div>
 	{/each}
 
 	{#each rows as row}
 		{#if row.kind === 'cell'}
-			<div class="label z{row.zebra}">{row.name}</div>
+			{@const inRow = picked?.group === row.g && picked?.cell === row.r}
+			<div class="label z{row.zebra}" class:cross={inRow}>{row.name}</div>
 			{#each game.players as player (player.id)}
 				{@const cell = player.groups[row.g]?.cells[row.r]}
 				{@const mood = recent[`${player.id}:${row.g}:${row.r}`]}
+				{@const inColumn = picked?.playerId === player.id}
 				<div
 					class="cell z{row.zebra} {mood ? `flash ${mood}` : ''}"
 					class:lead={isLeader(player.score)}
+					class:cross={inRow || inColumn}
+					class:picked={inRow && inColumn}
 				>
 					{#if cell}
 						{#key `${cell.score}-${cell.done}`}
-							<span class="val" in:scale={{ start: 2.2, duration: 500, easing: backOut }}>
+							<span class="val" in:scale={{ start: 2, duration: 450, easing: backOut }}>
 								{#if cell.done && cell.score > 0}
 									<span class:bonus={!cell.editable}
 										>{cell.editable ? cell.score : `+${cell.score}`}</span
@@ -97,7 +128,13 @@
 			<div class="sublabel">{row.name}</div>
 			{#each game.players as player (player.id)}
 				{@const subtotal = player.groups[row.g]?.subtotal ?? 0}
-				<div class="sub" class:lead={isLeader(player.score)}>{subtotal > 0 ? subtotal : ''}</div>
+				<div
+					class="sub"
+					class:lead={isLeader(player.score)}
+					class:cross={picked?.playerId === player.id}
+				>
+					{subtotal > 0 ? subtotal : ''}
+				</div>
 			{/each}
 		{/if}
 	{/each}
@@ -107,16 +144,13 @@
 	.board {
 		display: grid;
 		height: 100%;
-		min-height: 0;
+		flex: none;
 		overflow: hidden;
-		border: 0.4vh solid #c9a04a;
-		border-radius: 2.2vh;
-		background: linear-gradient(180deg, rgba(4, 46, 25, 0.8), rgba(2, 28, 15, 0.88));
-		box-shadow:
-			0 1.4vh 3.5vh rgba(0, 0, 0, 0.5),
-			inset 0 0 0 0.25vh rgba(0, 0, 0, 0.45);
-		--num: calc(var(--row) * 0.66);
-		--lab: calc(var(--row) * 0.52);
+		box-sizing: border-box;
+		border: 0.15vh solid rgba(255, 255, 255, 0.14);
+		border-radius: 1.6vh;
+		background: rgba(4, 28, 17, 0.82);
+		box-shadow: 0 1vh 3vh rgba(0, 0, 0, 0.35);
 	}
 
 	/* En-tête */
@@ -124,43 +158,33 @@
 		display: flex;
 		flex-direction: column;
 		justify-content: flex-end;
-		gap: 0.2vh;
-		padding: 1.2vh 1.2vw;
+		padding: 0 2vh 1.4vh 1.8vh;
 	}
 	.corner .k {
 		font-size: 1.5vh;
 		font-weight: 600;
-		letter-spacing: 0.22em;
+		letter-spacing: 0.18em;
 		text-transform: uppercase;
-		color: rgba(255, 244, 214, 0.55);
+		color: var(--muted);
 	}
 	.corner .v {
-		font-family: var(--display);
-		font-size: 3.4vh;
+		margin-top: 0.4vh;
+		font-size: 3vh;
+		font-weight: 700;
 		line-height: 1;
-		color: var(--gold);
+		white-space: nowrap;
+		color: var(--cream);
 	}
 	.head {
-		position: relative;
 		display: flex;
 		min-width: 0;
 		flex-direction: column;
 		align-items: center;
 		justify-content: flex-end;
-		gap: 0.4vh;
-		padding: 1.5vh 0.3vw 1vh;
+		padding: 0 0.3vh 1.2vh;
 	}
 	.head.lead {
-		background: linear-gradient(180deg, rgba(246, 196, 83, 0.3), rgba(246, 196, 83, 0.12));
-	}
-	.crown {
-		position: absolute;
-		top: 0.1vh;
-		left: 50%;
-		z-index: 1;
-		font-size: 2.4vh;
-		line-height: 1;
-		animation: crown 2.4s ease-in-out infinite;
+		background-color: rgba(230, 195, 106, 0.13);
 	}
 	.token {
 		position: relative;
@@ -170,41 +194,35 @@
 		position: absolute;
 		right: -0.9vh;
 		bottom: -0.4vh;
-		display: grid;
-		width: 2.3vh;
-		height: 2.3vh;
-		place-items: center;
+		display: flex;
+		width: 2.1vh;
+		height: 2.1vh;
+		align-items: center;
+		justify-content: center;
 		border-radius: 50%;
-		background: #fff8e7;
-		font-family: var(--display);
-		font-size: 1.5vh;
+		background: #f4ecd8;
+		font-size: 1.4vh;
+		font-weight: 700;
 		line-height: 1;
-		color: #3a2716;
-		box-shadow: 0 0.2vh 0.4vh rgba(0, 0, 0, 0.5);
+		color: #1d2a22;
 	}
 	.name {
 		max-width: 100%;
 		overflow: hidden;
-		padding: 0 0.2vw;
-		font-size: 2vh;
-		font-weight: 600;
-		line-height: 1.2;
+		margin-top: 0.6vh;
+		font-weight: 500;
+		line-height: 1.25;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-		text-shadow: 0 0.15vh 0.3vh rgba(0, 0, 0, 0.6);
+		color: var(--cream);
 	}
 	.total {
-		border-radius: 1vh;
-		background: rgba(0, 0, 0, 0.38);
-		padding: 0.35vh 0.9vw 0.25vh;
-		font-family: var(--display);
-		font-size: 3.2vh;
-		line-height: 1;
+		margin-top: 0.5vh;
+		font-weight: 700;
+		line-height: 1.1;
 	}
 	.head.lead .total {
-		background: linear-gradient(180deg, #ffe58a, #e9a91f);
-		color: #4a2a06;
-		box-shadow: 0 0.3vh 0.8vh rgba(0, 0, 0, 0.35);
+		color: var(--gold);
 	}
 
 	/* Lignes */
@@ -213,53 +231,46 @@
 		display: flex;
 		min-height: 0;
 		align-items: center;
-		border-top: 0.12vh solid rgba(0, 0, 0, 0.22);
 	}
 	.label {
-		overflow: hidden;
-		padding: 0 1.2vw;
+		padding: 0 2vh 0 1.8vh;
 		font-size: var(--lab);
-		font-weight: 600;
-		color: var(--cream);
+		font-weight: 500;
 		white-space: nowrap;
+		color: var(--cream);
 	}
 	.cell {
 		position: relative;
 		justify-content: center;
-		border-left: 0.12vh solid rgba(0, 0, 0, 0.22);
 		font-size: var(--num);
-		font-weight: 700;
+		font-weight: 600;
 		line-height: 1;
 	}
 	.z0 {
-		background-color: rgba(255, 255, 255, 0.07);
-	}
-	.z1 {
-		background-color: rgba(0, 0, 0, 0.1);
+		background-color: rgba(255, 255, 255, 0.055);
 	}
 	.cell.lead,
 	.sub.lead {
-		background-image: linear-gradient(rgba(246, 196, 83, 0.13), rgba(246, 196, 83, 0.13));
+		background-image: linear-gradient(rgba(230, 195, 106, 0.1), rgba(230, 195, 106, 0.1));
 	}
 	.val {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		text-shadow: 0 0.15vh 0.3vh rgba(0, 0, 0, 0.65);
 	}
 	.bonus {
 		color: var(--gold);
 	}
 	.crossed {
-		font-size: 0.85em;
-		color: #fda4af;
-		opacity: 0.75;
+		font-size: 0.8em;
+		font-weight: 400;
+		color: rgba(244, 236, 216, 0.4);
 	}
 	.todo {
-		width: calc(var(--row) * 0.2);
-		height: calc(var(--row) * 0.2);
+		width: var(--dot);
+		height: var(--dot);
 		border-radius: 50%;
-		background: rgba(255, 255, 255, 0.16);
+		background: rgba(255, 255, 255, 0.13);
 	}
 
 	/* Sous-totaux */
@@ -268,66 +279,92 @@
 		display: flex;
 		min-height: 0;
 		align-items: center;
-		background-color: rgba(0, 0, 0, 0.34);
-		border-top: 0.12vh solid rgba(201, 160, 74, 0.35);
+		background-color: rgba(0, 0, 0, 0.28);
 	}
 	.sublabel {
-		overflow: hidden;
-		padding: 0 1.2vw;
-		font-size: calc(var(--row) * 0.36);
+		padding: 0 2vh 0 1.8vh;
+		font-size: calc(var(--lab) * 0.62);
 		font-weight: 600;
 		letter-spacing: 0.16em;
 		text-transform: uppercase;
-		color: rgba(255, 244, 214, 0.5);
 		white-space: nowrap;
+		color: var(--muted);
 	}
 	.sub {
 		justify-content: center;
-		font-family: var(--display);
-		font-size: calc(var(--row) * 0.52);
-		color: rgba(246, 196, 83, 0.9);
+		font-size: calc(var(--num) * 0.72);
+		font-weight: 600;
+		color: rgba(230, 195, 106, 0.85);
 	}
 
-	/* Case qui vient d'être jouée */
+	/* Case ouverte sur le téléphone : sa ligne et sa colonne s'éclairent, la case est entourée */
+	.cross {
+		box-shadow: inset 0 0 0 100vh rgba(255, 255, 255, 0.09);
+	}
+	.label.cross {
+		color: var(--gold);
+	}
+	.head.cross .name {
+		color: var(--gold);
+	}
+	.picked::before {
+		content: '';
+		position: absolute;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		left: 0;
+		box-sizing: border-box;
+		border: 0.45vh solid var(--gold);
+		border-radius: 0.7vh;
+		background: rgba(230, 195, 106, 0.4);
+		pointer-events: none;
+		animation: picking 0.7s ease-in-out infinite alternate;
+	}
+	.picked .todo {
+		background: var(--gold);
+	}
+
+	/* Case qui vient d'être jouée : un cadre qui clignote (opacité seule, pour rester fluide) */
 	.flash::after {
 		content: '';
 		position: absolute;
-		inset: 0;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		left: 0;
+		box-sizing: border-box;
+		border: 0.3vh solid rgb(var(--glow));
+		background: rgba(var(--glow), 0.22);
+		opacity: 0;
 		pointer-events: none;
-		animation: flash 1.2s ease-in-out 5;
+		animation: flash 1.2s ease-in-out 4;
 	}
 	.flash.jackpot::after,
 	.flash.great::after {
-		--glow: 246, 196, 83;
+		--glow: 230, 195, 106;
 	}
 	.flash.good::after {
-		--glow: 134, 239, 172;
+		--glow: 150, 215, 170;
 	}
 	.flash.meh::after {
-		--glow: 226, 232, 240;
+		--glow: 200, 200, 195;
 	}
 	.flash.sad::after {
-		--glow: 125, 211, 252;
+		--glow: 140, 195, 235;
 	}
 
-	@keyframes flash {
-		0%,
-		100% {
-			background-color: rgba(var(--glow), 0);
-			box-shadow: inset 0 0 0 0 rgba(var(--glow), 0);
+	@keyframes picking {
+		from {
+			opacity: 0.55;
 		}
-		50% {
-			background-color: rgba(var(--glow), 0.3);
-			box-shadow: inset 0 0 0 0.35vh rgba(var(--glow), 0.95);
+		to {
+			opacity: 1;
 		}
 	}
-	@keyframes crown {
-		0%,
-		100% {
-			transform: translate(-50%, 0) rotate(-6deg);
-		}
+	@keyframes flash {
 		50% {
-			transform: translate(-50%, 0.4vh) rotate(6deg);
+			opacity: 1;
 		}
 	}
 </style>

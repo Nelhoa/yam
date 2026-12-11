@@ -4,6 +4,7 @@ import { createClient, type RealtimeChannel, type SupabaseClient } from '@supaba
 import type { Game, Grid } from './yam';
 import { CellEditable } from './Cells';
 import { TV_REALTIME_KEY, TV_REALTIME_URL } from './tv-config';
+import { cellClicked } from './store-cell-clicked';
 
 /**
  * Affichage TV. Trois transports, tous envoient le même état :
@@ -24,11 +25,14 @@ export type TvPlayer = {
 };
 /** min/max = valeurs possibles d'une case à remplir (absents pour une case calculée : bonus…) */
 export type TvRow = { name: string; min?: number; max?: number };
+/** Case que le marqueur vient d'ouvrir sur son téléphone, avant d'avoir choisi le score */
+export type TvSelected = { playerId: number; group: number; cell: number };
 export type TvState = {
 	gameId?: number;
 	title: string;
 	groups: { name: string; rows: TvRow[] }[];
 	players: TvPlayer[];
+	selected?: TvSelected;
 } | null;
 export type TvMessage = { type: 'state'; state: TvState } | { type: 'hello' };
 
@@ -203,11 +207,21 @@ function send(message: TvMessage) {
 	local?.postMessage(message);
 }
 
+function findSelected(grids: Grid[]): TvSelected | undefined {
+	const cell = get(cellClicked);
+	const grid = cell && grids.find((g) => g === cell.grid);
+	if (!cell || !grid) return undefined;
+	const group = grid.cellsGroups.findIndex((g) => g.cells.some((c) => c === cell));
+	const index = grid.cellsGroups[group]?.cells.findIndex((c) => c === cell) ?? -1;
+	return index < 0 ? undefined : { playerId: grid.id, group, cell: index };
+}
+
 function buildState(game: Game): TvState {
 	const grids = get(game.grids);
 	return {
 		gameId: game.id,
 		title: game.builderTitle,
+		selected: findSelected(grids),
 		groups: (grids[0]?.cellsGroups ?? []).map((group) => ({
 			name: group.name,
 			rows: group.cells.map((cell) =>
@@ -271,9 +285,12 @@ export function watchGame(game: Game | undefined) {
 		push();
 	};
 	const unsubGrids = game.grids.subscribe(watchGrids);
+	// La case ouverte sur le téléphone s'allume sur la télé avant même que le score soit choisi
+	const unsubSelected = cellClicked.subscribe(push);
 
 	return () => {
 		unsubGrids();
+		unsubSelected();
 		gridUnsubs.forEach((u) => u());
 	};
 }

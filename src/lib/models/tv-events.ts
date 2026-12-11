@@ -47,8 +47,13 @@ export const PLAYER_COLORS = [
 export function normalizeState(raw: unknown): TvState {
 	const state = raw as TvGame | null;
 	if (!state || !Array.isArray(state.players) || !Array.isArray(state.groups)) return null;
+	const selected = state.selected;
+	const valid =
+		!!selected &&
+		[selected.playerId, selected.group, selected.cell].every((n) => typeof n === 'number');
 	return {
 		...state,
+		selected: valid ? selected : undefined,
 		groups: state.groups.map((group) => ({
 			...group,
 			rows: (group.rows as (TvRow | string)[]).map((row) =>

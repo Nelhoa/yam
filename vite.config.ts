@@ -9,6 +9,12 @@ if (process.env.NODE_OPTIONS?.includes('--use-openssl-ca')) {
 
 const config: UserConfig = {
 	plugins: [sveltekit()],
+	build: {
+		// La page /tv s'ouvre dans le navigateur des télés, souvent vieux de plusieurs années :
+		// on évite la syntaxe JavaScript et CSS trop récente dans les fichiers produits.
+		target: 'es2017',
+		cssTarget: 'chrome61'
+	},
 	ssr: {
 		noExternal: ['chart.js']
 	}

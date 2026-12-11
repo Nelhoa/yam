@@ -106,6 +106,13 @@ describe('diffStates', () => {
 		expect(event?.bonuses).toEqual([{ name: 'Bonus', score: 35 }]);
 	});
 
+	it("n'annonce rien quand le marqueur ouvre seulement une case", () => {
+		const before = game(player(1, 'A', [9, null, null, null, null]));
+		const picking = { ...before, selected: { playerId: 1, group: 0, cell: 1 } };
+		expect(diffStates(before, picking)).toEqual([]);
+		expect(diffStates(picking, before)).toEqual([]);
+	});
+
 	it("ignore l'annulation d'une case", () => {
 		const before = game(player(1, 'A', [9, 24, null, null, null]));
 		const after = game(player(1, 'A', [9, null, null, null, null]));
@@ -176,5 +183,13 @@ describe('rankPlayers / normalizeState', () => {
 		const legacy = { title: 'T', groups: [{ name: 'G', rows: ['Uns', 'Deux'] }], players: [] };
 		expect(normalizeState(legacy)?.groups[0]?.rows).toEqual([{ name: 'Uns' }, { name: 'Deux' }]);
 		expect(normalizeState(null)).toBeNull();
+	});
+
+	it('garde la case ouverte par le marqueur, sauf si elle est mal formée', () => {
+		const state = { title: 'T', groups: [], players: [] };
+		const selected = { playerId: 2, group: 1, cell: 0 };
+		expect(normalizeState({ ...state, selected })?.selected).toEqual(selected);
+		expect(normalizeState({ ...state, selected: { playerId: 2 } })?.selected).toBeUndefined();
+		expect(normalizeState(state)?.selected).toBeUndefined();
 	});
 });

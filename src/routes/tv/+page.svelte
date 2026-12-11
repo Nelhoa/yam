@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { version } from '$app/environment';
 	import { fade } from 'svelte/transition';
 	import {
 		openTvChannel,
@@ -21,12 +22,14 @@
 		type TvEvent,
 		type TvGame
 	} from '$lib/models/tv-events';
+	import { playSound, startSound } from '$lib/models/tv-sound';
 	import DiceMascot from '$lib/components/Tv/DiceMascot.svelte';
 	import TvBoard from '$lib/components/Tv/TvBoard.svelte';
 	import TvEventBanner from '$lib/components/Tv/TvEventBanner.svelte';
 	import TvFireworks from '$lib/components/Tv/TvFireworks.svelte';
 	import TvJournal, { type JournalEntry } from '$lib/components/Tv/TvJournal.svelte';
 	import TvRanking from '$lib/components/Tv/TvRanking.svelte';
+	import TvSoundPill from '$lib/components/Tv/TvSoundPill.svelte';
 
 	let game: TvGame | null = null;
 	let connected = false;
@@ -92,14 +95,6 @@
 		}, 8000);
 	}
 
-	const ICONS: Record<Mood, string> = {
-		jackpot: '🎆',
-		great: '🔥',
-		good: '👍',
-		meh: '😐',
-		sad: '😭'
-	};
-
 	function announce(event: TvEvent) {
 		const shown: Shown = { ...event, uid: ++uid };
 		let entry: JournalEntry;
@@ -108,7 +103,6 @@
 			const bonuses = event.bonuses.map((b) => ` · ${b.name} +${b.score}`).join('');
 			entry = {
 				uid: shown.uid,
-				icon: ICONS[event.mood],
 				player: event.player,
 				color: colors[event.playerId] ?? '#888',
 				text: event.row + bonuses,
@@ -118,7 +112,6 @@
 		} else if (event.kind === 'lead') {
 			entry = {
 				uid: shown.uid,
-				icon: '👑',
 				player: event.player,
 				color: colors[event.playerId] ?? '#888',
 				text: 'prend la tête',
@@ -129,7 +122,6 @@
 			const winner = event.winners[0];
 			entry = {
 				uid: shown.uid,
-				icon: '🏆',
 				player: event.winners.map((w) => w.name).join(' & '),
 				color: (winner && colors[winner.id]) ?? '#888',
 				text: 'victoire !',
@@ -167,21 +159,25 @@
 		);
 	}
 
+	/** Position à l'écran (0 à 1) → position entre les deux haut-parleurs */
+	const stereo = (x: number) => (x - 0.5) * 1.4;
+
 	function celebrate(event: Shown) {
+		playSound(event.kind === 'score' ? event.mood : event.kind);
 		if (!fx) return;
 		if (event.kind === 'final') return fx.finale(11000);
 		if (event.kind === 'lead') {
-			fx.confetti(90, true);
+			fx.confetti(50, true);
 			fx.fireworks(2, 500, true);
 		} else if (event.mood === 'jackpot') {
-			fx.fireworks(12, 4800);
-			fx.confetti(140, true);
+			fx.fireworks(9, 4800);
+			fx.confetti(80, true);
 		} else if (event.mood === 'great') {
-			fx.fireworks(5, 1500);
+			fx.fireworks(4, 1500);
 		} else if (event.mood === 'good') {
-			fx.confetti(70);
+			fx.confetti(40);
 		} else if (event.mood === 'sad') {
-			fx.rain(80, 2600);
+			fx.rain(60, 2600);
 		}
 	}
 
@@ -193,7 +189,30 @@
 		show(normalizeState(message.state));
 	}
 
+	// ---------- Diagnostic affiché sur l'écran d'attente ----------
+
+	// Le petit script en tête de page (lisible même par un vieux navigateur de télé) affiche
+	// le navigateur et la taille d'écran. On y ajoute la date de cette version : si elle
+	// n'apparaît pas, c'est que le reste de la page n'a pas pu démarrer sur cet écran.
+	type Diag = { add(text: string): void; show(visible: boolean): void; remove(): void };
+	const diag = () => (window as unknown as { __tvDiag?: Diag }).__tvDiag;
+	let mounted = false;
+	$: if (mounted) diag()?.show(!(game && players.length));
+
+	function builtAt() {
+		const date = new Date(Number(version));
+		if (isNaN(date.getTime())) return version;
+		const two = (n: number) => String(n).padStart(2, '0');
+		return `${two(date.getDate())}/${two(date.getMonth() + 1)} ${two(date.getHours())}h${two(
+			date.getMinutes()
+		)}`;
+	}
+
 	onMount(() => {
+		mounted = true;
+		diag()?.add(`version du ${builtAt()}`);
+		const stopSound = startSound();
+
 		// Démo : le-yams.com/tv?demo joue une partie fictive pour voir les animations
 		demo = new URLSearchParams(location.search).has('demo');
 		if (demo) {
@@ -201,7 +220,9 @@
 			const stopDemo = createDemo(show);
 			return () => {
 				stopDemo();
+				stopSound();
 				resetShow();
+				diag()?.remove();
 			};
 		}
 
@@ -250,7 +271,9 @@
 		return () => {
 			bc?.close();
 			remote?.close();
+			stopSound();
 			resetShow();
+			diag()?.remove();
 		};
 	});
 
@@ -263,8 +286,12 @@
 	$: ranking = rankPlayers(players);
 	$: finished = isFinished(game);
 
-	// La grille s'élargit avec le nombre de joueurs, le podium prend le reste
-	$: boardShare = Math.min(63, 34 + players.length * 7.5);
+	// Le tableau prend toute la hauteur ; sa largeur dépend du nombre de joueurs,
+	// sans dépasser 60 % de l'écran. Tailles en vh.
+	const BOARD_VH = 94;
+	let innerWidth = 1920;
+	let innerHeight = 1080;
+	$: boardMax = (100 * innerWidth * 0.6) / Math.max(1, innerHeight);
 	// Le journal laisse sa place à la liste des joueurs hors podium
 	$: others = Math.max(0, players.length - 3);
 	$: journalSize = others === 0 ? 3 : others <= 2 ? 2 : others <= 4 ? 1 : 0;
@@ -277,46 +304,142 @@
 		(current.kind === 'final' || (current.kind === 'score' && current.mood === 'jackpot'));
 </script>
 
+<svelte:window bind:innerWidth bind:innerHeight />
+
 <svelte:head>
 	<title>Yams · TV</title>
-	<link rel="preconnect" href="https://fonts.googleapis.com" />
-	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
-	<link href="https://fonts.googleapis.com/css2?family=Lilita+One&display=swap" rel="stylesheet" />
+	<script>
+		/* Fonctions absentes des navigateurs de télé d'avant 2021 (Chrome 64 à 72) */
+		(function () {
+			if (typeof globalThis === 'undefined') window.globalThis = window;
+			function define(target, name, value) {
+				if (target[name]) return;
+				Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
+			}
+			define(Object, 'fromEntries', function (entries) {
+				var out = {};
+				var list = Array.from(entries);
+				for (var i = 0; i < list.length; i++) out[list[i][0]] = list[i][1];
+				return out;
+			});
+			define(Array.prototype, 'flat', function (depth) {
+				var left = depth === undefined ? 1 : depth;
+				return this.reduce(function (all, item) {
+					return all.concat(Array.isArray(item) && left > 0 ? item.flat(left - 1) : [item]);
+				}, []);
+			});
+			define(Array.prototype, 'flatMap', function (fn, self) {
+				return this.map(fn, self).flat();
+			});
+			define(window, 'queueMicrotask', function (fn) {
+				Promise.resolve().then(fn);
+			});
+		})();
+
+		/* Diagnostic, écrit en vieux JavaScript pour tourner partout : navigateur, écran, fluidité. */
+		(function () {
+			if (window.__tvDiag) return;
+			var ua = navigator.userAgent;
+			var parts = [];
+			var m = /(?:Chrome|CriOS)\/(\d+)/.exec(ua);
+			if (m) parts.push('Chrome ' + m[1]);
+			else if ((m = /Firefox\/(\d+)/.exec(ua))) parts.push('Firefox ' + m[1]);
+			else if ((m = /Version\/(\d+).*Safari/.exec(ua))) parts.push('Safari ' + m[1]);
+			else parts.push('navigateur inconnu');
+			var kinds = [
+				[/Web0S|webOS/i, 'webOS'],
+				[/Tizen/i, 'Tizen'],
+				[/CrKey/i, 'Chromecast'],
+				[/Android/i, 'Android'],
+				[/SMART-TV|SmartTV|NetCast/i, 'Smart TV'],
+				[/Windows/i, 'Windows'],
+				[/Mac OS/i, 'Mac']
+			];
+			for (var i = 0; i < kinds.length; i++) {
+				if (kinds[i][0].test(ua)) {
+					parts.push(kinds[i][1]);
+					break;
+				}
+			}
+			parts.push(window.innerWidth + '×' + window.innerHeight);
+			var el = null;
+			var visible = true;
+			function render() {
+				if (!document.body) return;
+				if (!el) {
+					el = document.createElement('div');
+					el.style.cssText =
+						'position:fixed;left:2.4vw;bottom:3vh;z-index:5;font:500 1.5vh Poppins,sans-serif;' +
+						'letter-spacing:.04em;color:rgba(255,255,255,.4);pointer-events:none';
+					document.body.appendChild(el);
+				}
+				el.style.display = visible ? 'block' : 'none';
+				el.textContent = parts.join(' · ');
+			}
+			window.__tvDiag = {
+				add: function (text) {
+					if (parts.indexOf(text) < 0) parts.push(text);
+					render();
+				},
+				show: function (value) {
+					visible = value;
+					render();
+				},
+				remove: function () {
+					if (el && el.parentNode) el.parentNode.removeChild(el);
+					el = null;
+				}
+			};
+			if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', render);
+			else render();
+			var raf = window.requestAnimationFrame;
+			if (!raf) return;
+			var frames = 0;
+			var began = 0;
+			raf(function tick(now) {
+				if (!began) began = now;
+				frames++;
+				if (now - began < 2000) raf(tick);
+				else window.__tvDiag.add(Math.round((frames * 1000) / (now - began)) + ' images/s');
+			});
+		})();
+	</script>
 </svelte:head>
 
 <div class="tv">
 	{#if game && players.length}
-		<header class="topbar">
-			<div class="brand">
-				<span class="logo"><DiceMascot mood={face} /></span>
-				<span class="title">Cosquer’Yams</span>
-				<span class="pill mode">{game.title}</span>
-			</div>
-			{#if code}
-				<span class="pill">📺 {code}</span>
-			{/if}
-		</header>
-
-		<main
-			class="table"
-			style="grid-template-columns: minmax(0, {boardShare}fr) minmax(0, {100 - boardShare}fr);"
-		>
+		<main class="table">
 			{#key gameKey}
-				<TvBoard {game} {ranking} {colors} {recent} />
-				<aside class="side">
-					<TvRanking {ranking} {colors} {moves} {finished} />
-					{#if journalSize}
-						<TvJournal entries={journal} size={journalSize} />
-					{/if}
-				</aside>
+				<TvBoard {game} {ranking} {colors} {recent} heightVh={BOARD_VH} maxWidthVh={boardMax} />
 			{/key}
+			<aside class="side">
+				<header class="topbar">
+					<div class="brand">
+						<span class="logo"><DiceMascot mood={face} /></span>
+						<span class="title">Cosquer’Yams</span>
+						<span class="mode">{game.title}</span>
+					</div>
+					<div class="tools">
+						<TvSoundPill />
+						{#if code}<span class="pill">Code {code}</span>{/if}
+					</div>
+				</header>
+				<div class="side-body">
+					{#key gameKey}
+						<TvRanking {ranking} {colors} {moves} {finished} />
+						{#if journalSize}
+							<TvJournal entries={journal} size={journalSize} />
+						{/if}
+					{/key}
+				</div>
+			</aside>
 		</main>
 	{:else}
 		<div class="lobby" in:fade>
 			<span class="lobby-mascot"><DiceMascot mood="idle" /></span>
 			<h1 class="lobby-title">Cosquer’Yams</h1>
 			{#if code && !connected}
-				<p class="hint">Sur le téléphone, touche <b>📺 TV</b> puis saisis ce code</p>
+				<p class="hint">Sur le téléphone, touche <b>TV</b> puis saisis ce code</p>
 				<div class="tiles">
 					{#each code.split('') as letter}
 						<span class="tile">{letter}</span>
@@ -326,15 +449,22 @@
 				<p class="hint">
 					{connected ? 'La table est prête… en attente des joueurs' : 'En attente de la partie…'}
 				</p>
-				{#if code}<span class="pill">📺 {code}</span>{/if}
+				{#if code}<span class="pill">Code {code}</span>{/if}
 			{/if}
+			<div class="lobby-sound"><TvSoundPill /></div>
 		</div>
 	{/if}
 
 	{#if spotlight}
 		<div class="dim" transition:fade={{ duration: 400 }}></div>
 	{/if}
-	<div class="fx"><TvFireworks bind:this={fx} /></div>
+	<div class="fx">
+		<TvFireworks
+			bind:this={fx}
+			on:launch={(e) => playSound('launch', { pan: stereo(e.detail.x) })}
+			on:burst={(e) => playSound('boom', { pan: stereo(e.detail.x) })}
+		/>
+	</div>
 	<div class="stage">
 		{#if current}
 			{#key current.uid}
@@ -346,107 +476,114 @@
 </div>
 
 <style>
+	/* Mise en page sans `inset` ni `gap` sur les flex : certains navigateurs de télé sont anciens */
 	.tv {
-		--gold: #f6c453;
-		--cream: #fff4d6;
-		--display: 'Lilita One', 'Poppins', sans-serif;
+		--gold: #e6c36a;
+		--cream: #f4ecd8;
+		--muted: rgba(244, 236, 216, 0.55);
 		position: fixed;
-		inset: 0;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		left: 0;
 		overflow: hidden;
-		/* Lampe au-dessus de la table, bords dans la pénombre, feutrine */
+		/* Feutrine, bords dans la pénombre */
 		background: radial-gradient(
-				ellipse 75% 65% at 50% 40%,
-				rgba(255, 233, 160, 0.22),
-				rgba(255, 233, 160, 0) 62%
+				ellipse 120% 110% at 50% 45%,
+				rgba(0, 0, 0, 0.12) 40%,
+				rgba(0, 0, 0, 0.62) 100%
 			),
-			radial-gradient(ellipse 120% 110% at 50% 45%, rgba(0, 0, 0, 0) 48%, rgba(0, 0, 0, 0.62) 100%),
 			url('/yam-texture.jpg');
 		font-family: 'Poppins', sans-serif;
-		color: #fff8e7;
+		color: #f7f3e8;
 	}
-	/* Bord en bois de la table, liseré en laiton */
 	.frame {
 		position: absolute;
-		inset: 0;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		left: 0;
 		z-index: 40;
-		border: 1.5vh solid;
-		border-image: linear-gradient(
-				135deg,
-				#7b4a22 0%,
-				#4a2913 22%,
-				#8b5a2b 45%,
-				#55301a 68%,
-				#7b4a22 100%
-			)
-			1;
-		box-shadow:
-			inset 0 0 0 0.35vh rgba(246, 196, 83, 0.6),
-			inset 0 0 5vh 1vh rgba(0, 0, 0, 0.45);
+		border: 0.9vh solid #22150b;
+		box-shadow: inset 0 0 0 0.15vh rgba(230, 195, 106, 0.3);
 		pointer-events: none;
-	}
-
-	.topbar {
-		position: absolute;
-		top: 3.5vh;
-		right: 3.4vw;
-		left: 3.4vw;
-		display: flex;
-		height: 7vh;
-		align-items: center;
-		justify-content: space-between;
-	}
-	.brand {
-		display: flex;
-		align-items: center;
-		gap: 1vw;
-	}
-	.logo {
-		width: 7.4vh;
-		height: 7.4vh;
-	}
-	.title,
-	.lobby-title {
-		background: linear-gradient(180deg, #fff3b0 0%, #f6c453 55%, #e0961a 100%);
-		-webkit-background-clip: text;
-		background-clip: text;
-		font-family: var(--display);
-		font-weight: 400;
-		line-height: 1.1;
-		color: transparent;
-		filter: drop-shadow(0 0.35vh 0 rgba(60, 30, 5, 0.85))
-			drop-shadow(0 0.8vh 1.2vh rgba(0, 0, 0, 0.45));
-	}
-	.title {
-		font-size: 5.2vh;
-	}
-	.pill {
-		border: 0.2vh solid rgba(246, 196, 83, 0.45);
-		border-radius: 3vh;
-		background: rgba(2, 28, 15, 0.6);
-		padding: 0.6vh 1.2vw;
-		font-size: 2vh;
-		font-weight: 600;
-		letter-spacing: 0.06em;
-		color: var(--cream);
-	}
-	.pill.mode {
-		margin-left: 0.4vw;
 	}
 
 	.table {
 		position: absolute;
-		top: 12.1vh;
-		right: 3.4vw;
-		bottom: 3.5vh;
-		left: 3.4vw;
-		display: grid;
-		gap: 2.2vw;
+		top: 3vh;
+		right: 3vw;
+		bottom: 3vh;
+		left: 3vw;
+		display: flex;
 	}
 	.side {
 		display: flex;
-		min-height: 0;
+		min-width: 0;
+		flex: 1 1 0;
 		flex-direction: column;
-		gap: 1.8vh;
+		margin-left: 2.6vw;
+	}
+	.side-body {
+		display: flex;
+		width: 100%;
+		max-width: 96vh;
+		min-height: 0;
+		flex: 1 1 0;
+		flex-direction: column;
+		margin: 0 auto;
+	}
+
+	.topbar {
+		display: flex;
+		height: 6vh;
+		flex: none;
+		align-items: center;
+		justify-content: space-between;
+		margin-bottom: 2vh;
+	}
+	.brand,
+	.tools {
+		display: flex;
+		min-width: 0;
+		align-items: center;
+	}
+	.logo {
+		width: 5.6vh;
+		height: 5.6vh;
+		flex: none;
+	}
+	.title {
+		margin-left: 1.4vh;
+		font-size: 3vh;
+		font-weight: 700;
+		line-height: 1;
+		white-space: nowrap;
+		color: var(--gold);
+	}
+	.mode {
+		overflow: hidden;
+		margin-left: 1.6vh;
+		font-size: 1.9vh;
+		font-weight: 500;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--muted);
+	}
+	.pill {
+		border: 0.15vh solid rgba(255, 255, 255, 0.16);
+		border-radius: 3vh;
+		background: rgba(4, 28, 17, 0.7);
+		padding: 0.7vh 1.6vh;
+		font-size: 1.8vh;
+		font-weight: 500;
+		letter-spacing: 0.06em;
+		line-height: 1.2;
+		white-space: nowrap;
+		color: var(--cream);
+	}
+	.tools .pill {
+		margin-left: 1.2vh;
 	}
 
 	/* Écran d'attente */
@@ -456,67 +593,83 @@
 		flex-direction: column;
 		align-items: center;
 		justify-content: center;
-		gap: 2.4vh;
 	}
 	.lobby-mascot {
-		width: 24vh;
-		height: 24vh;
+		width: 20vh;
+		height: 20vh;
 	}
 	.lobby-title {
-		margin: 0;
-		font-size: 10vh;
+		margin: 2vh 0 0;
+		font-size: 7.5vh;
+		font-weight: 700;
+		line-height: 1.1;
+		color: var(--gold);
 	}
 	.hint {
-		margin: 0;
-		font-size: 3.2vh;
-		color: rgba(255, 244, 214, 0.85);
+		margin: 2vh 0 0;
+		font-size: 3vh;
+		color: rgba(244, 236, 216, 0.85);
 	}
 	.hint b {
 		color: #fff;
 	}
+	.lobby .pill {
+		margin-top: 2.4vh;
+	}
+	.lobby-sound {
+		position: absolute;
+		right: 3vw;
+		bottom: 4vh;
+	}
 	.tiles {
 		display: flex;
-		gap: 1.6vh;
-		margin-top: 1vh;
+		margin-top: 3.4vh;
 	}
 	.tile {
-		display: grid;
+		display: flex;
 		width: 13vh;
 		height: 15vh;
-		place-items: center;
-		border-radius: 2.2vh;
-		background: linear-gradient(180deg, #fffdf6 0%, #ece2ca 100%);
-		box-shadow:
-			0 1vh 0 #b9aa88,
-			0 2.2vh 3.5vh rgba(0, 0, 0, 0.5);
-		font-family: var(--display);
-		font-size: 10.5vh;
+		align-items: center;
+		justify-content: center;
+		margin: 0 0.8vh;
+		border-radius: 1.8vh;
+		background: #f4ecd8;
+		box-shadow: 0 0.8vh 0 #b9ad8f;
+		font-size: 9.5vh;
+		font-weight: 700;
 		line-height: 1;
-		color: #3a2716;
+		color: #1d2a22;
 	}
 
 	/* Effets et bandeaux, au-dessus de la table */
 	.dim {
 		position: absolute;
-		inset: 0;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		left: 0;
 		z-index: 10;
-		background: rgba(0, 0, 0, 0.55);
+		background: rgba(0, 0, 0, 0.5);
 	}
 	.fx {
 		position: absolute;
-		inset: 0;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		left: 0;
 		z-index: 20;
 		pointer-events: none;
 	}
 	.stage {
 		position: absolute;
-		inset: 0;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		left: 0;
 		z-index: 30;
-		display: grid;
-		place-items: center;
+		display: flex;
+		align-items: center;
+		justify-content: center;
 		pointer-events: none;
-	}
-	.stage > :global(*) {
-		grid-area: 1 / 1;
 	}
 </style>
