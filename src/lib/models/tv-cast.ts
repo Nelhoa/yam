@@ -107,12 +107,6 @@ export function connectCode(rawCode: string) {
 	);
 }
 
-// Reprend la diffusion après un rechargement de la page
-if (browser && realtimeEnabled) {
-	const saved = sessionStorage.getItem(CODE_KEY);
-	if (saved) connectCode(saved);
-}
-
 // ---------- Presentation API (cast depuis Chrome ordinateur) ----------
 
 // Types minimaux : la Presentation API n'est pas dans lib.dom de TS 4.9
@@ -293,4 +287,15 @@ export function watchGame(game: Game | undefined) {
 		unsubSelected();
 		gridUnsubs.forEach((u) => u());
 	};
+}
+
+// Reprend la diffusion après un rechargement de la page. À garder tout en bas du fichier :
+// connectCode se sert de variables déclarées plus haut, qui doivent déjà exister.
+if (browser && realtimeEnabled) {
+	try {
+		const saved = sessionStorage.getItem(CODE_KEY);
+		if (saved) connectCode(saved);
+	} catch (err) {
+		console.warn('[tv-cast]', err);
+	}
 }
