@@ -9,6 +9,7 @@
 	import { createEventDispatcher } from 'svelte';
 	import GridBase from './GridBase.svelte';
 	import FullScreenButton from './FullScreenButton.svelte';
+	import TvButton from './TvButton.svelte';
 	const dispatch = createEventDispatcher();
 
 	export let game: Game;
@@ -58,6 +59,7 @@
 			<button class="rounded bg-black/20 px-3 py-[1px]" on:click={() => game.gridMode.set(false)}
 				>Vue solo</button
 			>
+			<TvButton />
 			<FullScreenButton />
 		</div>
 	</div>

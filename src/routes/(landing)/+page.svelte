@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
+	import { watchGame } from '$lib/models/tv-cast';
 	import Game from '$lib/components/App-YamBase/Game.svelte';
 	import type { Game as GameClass } from '$lib/models/yam';
 	import { loadYamStores } from '$lib/models/store-load';
@@ -21,6 +22,14 @@
 	}
 
 	onMount(() => loadYamStores());
+
+	// Pousse la partie en cours vers la TV (Chromecast ou onglet /tv)
+	let stopWatching: (() => void) | undefined;
+	$: if (typeof window !== 'undefined') {
+		stopWatching?.();
+		stopWatching = watchGame(game);
+	}
+	onDestroy(() => stopWatching?.());
 </script>
 
 {#if game}

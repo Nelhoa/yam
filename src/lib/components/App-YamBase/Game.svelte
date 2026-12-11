@@ -7,6 +7,7 @@
 	import { flip } from 'svelte/animate';
 	import _ from 'lodash';
 	import PlayerList from './PlayerList.svelte';
+	import TvButton from './TvButton.svelte';
 	const dispatch = createEventDispatcher();
 
 	export let game: Game;
@@ -45,10 +46,12 @@
 			{/each}
 		</div>
 		<div class="mt-auto">
-			<button
-				class="mb-4 rounded bg-black/20 px-3 py-[1px]"
-				on:click={() => game.gridMode.set(true)}>Vue grilles</button
-			>
+			<div class="mb-4 flex gap-2">
+				<button class="rounded bg-black/20 px-3 py-[1px]" on:click={() => game.gridMode.set(true)}
+					>Vue grilles</button
+				>
+				<TvButton />
+			</div>
 			<PlayerList {game} />
 		</div>
 	</div>
