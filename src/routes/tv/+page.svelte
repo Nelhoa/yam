@@ -3,15 +3,20 @@
 	import { flip } from 'svelte/animate';
 	import { fly, fade } from 'svelte/transition';
 	import { cn } from '$lib/utils/cn';
-	import type {
-		PresentationConnectionLike,
-		TvMessage,
-		TvPlayer,
-		TvState
+	import {
+		openTvChannel,
+		randomCode,
+		realtimeEnabled,
+		type PresentationConnectionLike,
+		type TvMessage,
+		type TvPlayer,
+		type TvState
 	} from '$lib/models/tv-cast';
 
 	let state: TvState = null;
 	let connected = false;
+	let code: string | undefined;
+	let isCastReceiver = false;
 
 	function apply(message: TvMessage) {
 		if (message?.type === 'state') state = message.state;
@@ -37,6 +42,7 @@
 				/* le contrôleur renverra l'état à la connexion */
 			}
 		};
+		isCastReceiver = !!receiver;
 		receiver?.connectionList.then((list) => {
 			list.connections.forEach(handle);
 			list.onconnectionavailable = (e) => handle(e.connection);
@@ -51,7 +57,25 @@
 			};
 			bc.postMessage({ type: 'hello' } satisfies TvMessage);
 		}
-		return () => bc?.close();
+		// 3. Code à saisir sur le téléphone, messages via Supabase Realtime
+		let remote: ReturnType<typeof openTvChannel> | undefined;
+		if (realtimeEnabled && !receiver) {
+			code = localStorage.getItem('yam-tv-screen-code') ?? randomCode();
+			localStorage.setItem('yam-tv-screen-code', code);
+			const onRemote = (msg: TvMessage) => {
+				if (msg?.type === 'state') connected = true;
+				apply(msg);
+			};
+			remote = openTvChannel(code, onRemote, (status) => {
+				// Demande l'état complet à chaque (re)connexion
+				if (status === 'connected') remote?.send({ type: 'hello' });
+			});
+		}
+
+		return () => {
+			bc?.close();
+			remote?.close();
+		};
 	});
 
 	// Classement avec ex aequo (1, 2, 2, 4…)
@@ -96,9 +120,20 @@
 				class="w-[18vh] animate-bounce drop-shadow"
 			/>
 			<div class="text-[6vh] font-bold">Cosquer’Yams !</div>
-			<div class="text-[2.6vh] text-white/60">
-				{connected ? 'En attente des joueurs…' : 'En attente de la partie…'}
-			</div>
+			{#if code && !connected}
+				<div class="mt-[2vh] text-center text-[2.8vh] text-white/70">
+					Sur le téléphone : <b>📺 TV</b>, puis saisis le code
+				</div>
+				<div
+					class="rounded-[2vh] bg-black/25 px-[4vh] py-[1.5vh] text-[14vh] font-black leading-none tracking-[0.15em] shadow-2xl"
+				>
+					{code}
+				</div>
+			{:else}
+				<div class="text-[2.6vh] text-white/60">
+					{connected ? 'En attente des joueurs…' : 'En attente de la partie…'}
+				</div>
+			{/if}
 		</div>
 	{:else}
 		<div class="grid h-full grid-cols-[minmax(0,62fr)_minmax(0,38fr)] gap-[3vw] px-[4vw] py-[4vh]">
@@ -261,6 +296,11 @@
 					</div>
 				{/if}
 			</div>
+		</div>
+	{/if}
+	{#if code && state && state.players.length > 0}
+		<div class="absolute bottom-[1vh] right-[1.5vw] text-[1.6vh] font-semibold text-white/40">
+			📺 {code}
 		</div>
 	{/if}
 </div>

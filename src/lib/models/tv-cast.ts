@@ -1,13 +1,17 @@
 import { browser } from '$app/environment';
 import { get, writable } from 'svelte/store';
+import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
 import type { Game, Grid } from './yam';
 import { CellEditable } from './Cells';
+import { TV_REALTIME_KEY, TV_REALTIME_URL } from './tv-config';
 
 /**
- * Affichage TV via la Presentation API de Chrome (Chromecast).
- * Le téléphone (contrôleur) ouvre /tv sur le Chromecast et lui envoie l'état de la partie.
- * Un BroadcastChannel est aussi utilisé : ouvrir /tv dans un autre onglet du même navigateur
- * permet de tester sans Chromecast.
+ * Affichage TV. Trois transports, tous envoient le même état :
+ * - code : la TV ouvre /tv et affiche un code, le téléphone le saisit. Les messages passent
+ *   par un canal Supabase Realtime (broadcast) éphémère. Marche partout (Android, iPhone…).
+ * - cast : Presentation API de Chrome sur ordinateur (Chromecast). Inutilisable sur Android
+ *   pour une page web sans appli Cast enregistrée.
+ * - local : BroadcastChannel, pour tester /tv dans un autre onglet du même navigateur.
  */
 
 export type TvCell = { score: number; done: boolean; editable: boolean };
@@ -25,11 +29,78 @@ export type TvState = {
 } | null;
 export type TvMessage = { type: 'state'; state: TvState } | { type: 'hello' };
 
-export type TvStatus = 'unsupported' | 'idle' | 'connecting' | 'connected';
+export type TvStatus = 'idle' | 'connecting' | 'connected' | 'error';
 export const tvStatus = writable<TvStatus>('idle');
+export const tvCode = writable<string | undefined>();
 
 export const TV_PATH = '/tv';
-const CHANNEL = 'yam-tv';
+const LOCAL_CHANNEL = 'yam-tv';
+
+// ---------- Realtime (code) ----------
+
+export const realtimeEnabled = Boolean(TV_REALTIME_URL && TV_REALTIME_KEY);
+let client: SupabaseClient | undefined;
+
+const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sans 0/O, 1/I/L
+export function randomCode() {
+	return Array.from({ length: 4 }, () => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]).join('');
+}
+export function normalizeCode(code: string) {
+	return code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+}
+
+/** Ouvre le canal éphémère d'un code. Utilisé par le téléphone et par la TV. */
+export function openTvChannel(
+	code: string,
+	onMessage: (msg: TvMessage) => void,
+	onStatus: (status: TvStatus) => void
+) {
+	client ??= createClient(TV_REALTIME_URL, TV_REALTIME_KEY, {
+		auth: { persistSession: false, autoRefreshToken: false }
+	});
+	const channel: RealtimeChannel = client.channel(`yam-tv-${code}`, {
+		config: { broadcast: { self: false } }
+	});
+	channel.on('broadcast', { event: 'msg' }, ({ payload }) => onMessage(payload as TvMessage));
+	onStatus('connecting');
+	channel.subscribe((status) => {
+		if (status === 'SUBSCRIBED') onStatus('connected');
+		else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') onStatus('error');
+	});
+	return {
+		send: (msg: TvMessage) => channel.send({ type: 'broadcast', event: 'msg', payload: msg }),
+		close: () => client?.removeChannel(channel)
+	};
+}
+
+let remote: ReturnType<typeof openTvChannel> | undefined;
+const CODE_KEY = 'yam-tv-code';
+
+export function connectCode(rawCode: string) {
+	const code = normalizeCode(rawCode);
+	if (code.length !== 4 || !realtimeEnabled) return;
+	disconnectTv();
+	tvCode.set(code);
+	sessionStorage.setItem(CODE_KEY, code);
+	remote = openTvChannel(
+		code,
+		(msg) => {
+			if (msg.type === 'hello') send({ type: 'state', state: lastState });
+		},
+		(status) => {
+			tvStatus.set(status);
+			if (status === 'connected') send({ type: 'state', state: lastState });
+		}
+	);
+}
+
+// Reprend la diffusion après un rechargement de la page
+if (browser && realtimeEnabled) {
+	const saved = sessionStorage.getItem(CODE_KEY);
+	if (saved) connectCode(saved);
+}
+
+// ---------- Presentation API (cast depuis Chrome ordinateur) ----------
 
 // Types minimaux : la Presentation API n'est pas dans lib.dom de TS 4.9
 export interface PresentationConnectionLike extends EventTarget {
@@ -48,13 +119,7 @@ interface PresentationRequestLike {
 type PresentationRequestCtor = new (urls: string[]) => PresentationRequestLike;
 
 let connection: PresentationConnectionLike | undefined;
-let lastState: TvState = null;
 let request: PresentationRequestLike | undefined;
-const local = browser && 'BroadcastChannel' in window ? new BroadcastChannel(CHANNEL) : undefined;
-
-local?.addEventListener('message', (e: MessageEvent<TvMessage>) => {
-	if (e.data?.type === 'hello') send({ type: 'state', state: lastState });
-});
 
 function getRequest() {
 	if (!browser) return undefined;
@@ -65,13 +130,8 @@ function getRequest() {
 	return request;
 }
 
-if (browser && !getRequest()) tvStatus.set('unsupported');
-
-function send(message: TvMessage) {
-	const data = JSON.stringify(message);
-	if (connection?.state === 'connected') connection.send(data);
-	local?.postMessage(message);
-}
+/** Cast direct seulement sur Chrome ordinateur (Android ne sait pas caster une page web). */
+export const canCast = browser && !!getRequest() && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 
 function attach(conn: PresentationConnectionLike) {
 	connection = conn;
@@ -91,23 +151,46 @@ function attach(conn: PresentationConnectionLike) {
 	if (conn.state === 'connected') onConnected();
 }
 
-export async function startTv() {
+export async function startCast() {
 	const req = getRequest();
 	if (!req) return;
+	disconnectTv();
 	tvStatus.set('connecting');
 	try {
 		attach(await req.start());
 	} catch (err) {
-		// Picker fermé ou aucun appareil trouvé
 		console.warn('[tv-cast]', err);
-		tvStatus.set(connection ? 'connected' : 'idle');
+		tvStatus.set(connection ? 'connected' : 'error');
 	}
 }
 
-export function stopTv() {
+export function disconnectTv() {
 	connection?.terminate();
 	connection = undefined;
+	remote?.close();
+	remote = undefined;
+	tvCode.set(undefined);
+	if (browser) sessionStorage.removeItem(CODE_KEY);
 	tvStatus.set('idle');
+}
+
+// ---------- Envoi de l'état ----------
+
+let lastState: TvState = null;
+// Ouvert seulement côté téléphone (premier watchGame), sinon la page /tv se répondrait à elle-même
+let local: BroadcastChannel | undefined;
+function openLocalChannel() {
+	if (local || !browser || !('BroadcastChannel' in window)) return;
+	local = new BroadcastChannel(LOCAL_CHANNEL);
+	local.addEventListener('message', (e: MessageEvent<TvMessage>) => {
+		if (e.data?.type === 'hello') send({ type: 'state', state: lastState });
+	});
+}
+
+function send(message: TvMessage) {
+	if (connection?.state === 'connected') connection.send(JSON.stringify(message));
+	if (remote && get(tvStatus) === 'connected') remote.send(message);
+	local?.postMessage(message);
 }
 
 function buildState(game: Game): TvState {
@@ -140,6 +223,7 @@ function buildState(game: Game): TvState {
 
 /** Suit une partie et pousse son état vers la TV à chaque changement. */
 export function watchGame(game: Game | undefined) {
+	openLocalChannel();
 	if (!game) {
 		lastState = null;
 		send({ type: 'state', state: null });
