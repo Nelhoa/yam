@@ -1,28 +1,210 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { flip } from 'svelte/animate';
-	import { fly, fade } from 'svelte/transition';
-	import { cn } from '$lib/utils/cn';
+	import { fade } from 'svelte/transition';
 	import {
 		openTvChannel,
 		randomCode,
 		realtimeEnabled,
 		type PresentationConnectionLike,
-		type TvMessage,
-		type TvPlayer,
-		type TvState
+		type TvMessage
 	} from '$lib/models/tv-cast';
+	import { createDemo } from '$lib/models/tv-demo';
+	import {
+		PLAYER_COLORS,
+		diffStates,
+		eventDuration,
+		isFinished,
+		normalizeState,
+		rankPlayers,
+		sameGame,
+		type Mood,
+		type TvEvent,
+		type TvGame
+	} from '$lib/models/tv-events';
+	import DiceMascot from '$lib/components/Tv/DiceMascot.svelte';
+	import TvBoard from '$lib/components/Tv/TvBoard.svelte';
+	import TvEventBanner from '$lib/components/Tv/TvEventBanner.svelte';
+	import TvFireworks from '$lib/components/Tv/TvFireworks.svelte';
+	import TvJournal, { type JournalEntry } from '$lib/components/Tv/TvJournal.svelte';
+	import TvRanking from '$lib/components/Tv/TvRanking.svelte';
 
-	let state: TvState = null;
+	let game: TvGame | null = null;
 	let connected = false;
 	let code: string | undefined;
-	let isCastReceiver = false;
+	let demo = false;
 
-	function apply(message: TvMessage) {
-		if (message?.type === 'state') state = message.state;
+	// ---------- Le spectacle : bandeaux, effets, journal ----------
+
+	type Shown = TvEvent & { uid: number };
+	let uid = 0;
+	let queue: Shown[] = [];
+	let current: Shown | null = null;
+	let journal: JournalEntry[] = [];
+	let recent: Record<string, Mood> = {};
+	let moves: Record<number, number> = {};
+	let fx: TvFireworks | undefined;
+	/** Change à chaque nouvelle partie : la table est alors redessinée de zéro */
+	let gameKey = 0;
+
+	const timers = new Set<ReturnType<typeof setTimeout>>();
+	function later(fn: () => void, ms: number) {
+		const timer = setTimeout(() => {
+			timers.delete(timer);
+			fn();
+		}, ms);
+		timers.add(timer);
+	}
+
+	function resetShow() {
+		timers.forEach(clearTimeout);
+		timers.clear();
+		fx?.stop();
+		queue = [];
+		current = null;
+		journal = [];
+		recent = {};
+		moves = {};
+		gameKey += 1;
+	}
+
+	/** Nouvel état complet de la partie : on en déduit ce qui vient de se passer. */
+	function show(next: TvGame | null) {
+		const events = diffStates(game, next);
+		if (!sameGame(game, next)) resetShow();
+		else if (game && next) trackRankMoves(game, next);
+		game = next;
+		events.forEach(announce);
+	}
+
+	function trackRankMoves(before: TvGame, after: TvGame) {
+		if (!before.players.some((p) => p.score > 0)) return;
+		const oldRanks = new Map(rankPlayers(before.players).map((p) => [p.id, p.rank]));
+		const changed: Record<number, number> = {};
+		for (const player of rankPlayers(after.players)) {
+			const old = oldRanks.get(player.id);
+			if (old !== undefined && old !== player.rank) changed[player.id] = old - player.rank;
+		}
+		const ids = Object.keys(changed).map(Number);
+		if (!ids.length) return;
+		moves = { ...moves, ...changed };
+		later(() => {
+			moves = Object.fromEntries(Object.entries(moves).filter(([id]) => !ids.includes(Number(id))));
+		}, 8000);
+	}
+
+	const ICONS: Record<Mood, string> = {
+		jackpot: '🎆',
+		great: '🔥',
+		good: '👍',
+		meh: '😐',
+		sad: '😭'
+	};
+
+	function announce(event: TvEvent) {
+		const shown: Shown = { ...event, uid: ++uid };
+		let entry: JournalEntry;
+		if (event.kind === 'score') {
+			if (event.cell) flashCell(`${event.playerId}:${event.cell.g}:${event.cell.r}`, event.mood);
+			const bonuses = event.bonuses.map((b) => ` · ${b.name} +${b.score}`).join('');
+			entry = {
+				uid: shown.uid,
+				icon: ICONS[event.mood],
+				player: event.player,
+				color: colors[event.playerId] ?? '#888',
+				text: event.row + bonuses,
+				points: event.mood === 'sad' ? '✕' : `+${event.score}`,
+				tone: event.mood === 'sad' ? 'bad' : event.mood === 'meh' ? 'neutral' : 'good'
+			};
+		} else if (event.kind === 'lead') {
+			entry = {
+				uid: shown.uid,
+				icon: '👑',
+				player: event.player,
+				color: colors[event.playerId] ?? '#888',
+				text: 'prend la tête',
+				points: String(event.score),
+				tone: 'good'
+			};
+		} else {
+			const winner = event.winners[0];
+			entry = {
+				uid: shown.uid,
+				icon: '🏆',
+				player: event.winners.map((w) => w.name).join(' & '),
+				color: (winner && colors[winner.id]) ?? '#888',
+				text: 'victoire !',
+				points: String(event.score),
+				tone: 'good'
+			};
+		}
+		journal = [entry, ...journal].slice(0, 3);
+		// Si les coups s'enchaînent plus vite que les bandeaux, on ne garde que les plus récents
+		queue = [...queue, shown].slice(-4);
+		play();
+	}
+
+	function flashCell(key: string, mood: Mood) {
+		recent = { ...recent, [key]: mood };
+		later(() => {
+			recent = Object.fromEntries(Object.entries(recent).filter(([k]) => k !== key));
+		}, 6500);
+	}
+
+	function play() {
+		if (current || !queue.length) return;
+		const [next, ...rest] = queue;
+		if (!next) return;
+		queue = rest;
+		current = next;
+		celebrate(next);
+		const hurry = rest.length > 1 ? 0.65 : 1;
+		later(
+			() => {
+				current = null;
+				later(play, 450);
+			},
+			eventDuration(next) * hurry
+		);
+	}
+
+	function celebrate(event: Shown) {
+		if (!fx) return;
+		if (event.kind === 'final') return fx.finale(11000);
+		if (event.kind === 'lead') {
+			fx.confetti(90, true);
+			fx.fireworks(2, 500, true);
+		} else if (event.mood === 'jackpot') {
+			fx.fireworks(12, 4800);
+			fx.confetti(140, true);
+		} else if (event.mood === 'great') {
+			fx.fireworks(5, 1500);
+		} else if (event.mood === 'good') {
+			fx.confetti(70);
+		} else if (event.mood === 'sad') {
+			fx.rain(80, 2600);
+		}
+	}
+
+	// ---------- Réception de la partie ----------
+
+	function receive(message: TvMessage) {
+		if (message?.type !== 'state') return;
+		connected = true;
+		show(normalizeState(message.state));
 	}
 
 	onMount(() => {
+		// Démo : le-yams.com/tv?demo joue une partie fictive pour voir les animations
+		demo = new URLSearchParams(location.search).has('demo');
+		if (demo) {
+			connected = true;
+			const stopDemo = createDemo(show);
+			return () => {
+				stopDemo();
+				resetShow();
+			};
+		}
+
 		// 1. Ouverte par le Chromecast via la Presentation API
 		type Receiver = {
 			connectionList: Promise<{
@@ -34,7 +216,7 @@
 			.presentation?.receiver;
 		const handle = (conn: PresentationConnectionLike) => {
 			connected = true;
-			conn.onmessage = (e) => apply(JSON.parse(e.data));
+			conn.onmessage = (e) => receive(JSON.parse(e.data));
 			conn.onclose = conn.onterminate = () => (connected = false);
 			try {
 				conn.send(JSON.stringify({ type: 'hello' }));
@@ -42,7 +224,6 @@
 				/* le contrôleur renverra l'état à la connexion */
 			}
 		};
-		isCastReceiver = !!receiver;
 		receiver?.connectionList.then((list) => {
 			list.connections.forEach(handle);
 			list.onconnectionavailable = (e) => handle(e.connection);
@@ -51,22 +232,16 @@
 		// 2. Ouverte dans un autre onglet du même navigateur (test sans Chromecast)
 		const bc = 'BroadcastChannel' in window ? new BroadcastChannel('yam-tv') : undefined;
 		if (bc) {
-			bc.onmessage = (e) => {
-				connected = true;
-				apply(e.data);
-			};
+			bc.onmessage = (e) => receive(e.data);
 			bc.postMessage({ type: 'hello' } satisfies TvMessage);
 		}
+
 		// 3. Code à saisir sur le téléphone, messages via Supabase Realtime
 		let remote: ReturnType<typeof openTvChannel> | undefined;
 		if (realtimeEnabled && !receiver) {
 			code = localStorage.getItem('yam-tv-screen-code') ?? randomCode();
 			localStorage.setItem('yam-tv-screen-code', code);
-			const onRemote = (msg: TvMessage) => {
-				if (msg?.type === 'state') connected = true;
-				apply(msg);
-			};
-			remote = openTvChannel(code, onRemote, (status) => {
+			remote = openTvChannel(code, receive, (status) => {
 				// Demande l'état complet à chaque (re)connexion
 				if (status === 'connected') remote?.send({ type: 'hello' });
 			});
@@ -75,232 +250,273 @@
 		return () => {
 			bc?.close();
 			remote?.close();
+			resetShow();
 		};
 	});
 
-	// Classement avec ex aequo (1, 2, 2, 4…)
-	type Ranked = TvPlayer & { rank: number };
-	$: ranking = [...(state?.players ?? [])]
-		.sort((a, b) => b.score - a.score)
-		.map((p, i, arr) => ({ ...p, rank: arr.findIndex((o) => o.score === p.score) + 1 })) as Ranked[];
-	$: podium = [ranking[1], ranking[0], ranking[2]].filter(Boolean) as Ranked[];
-	$: others = ranking.slice(3);
-	$: leaderScore = ranking[0]?.score ?? 0;
+	// ---------- Affichage ----------
 
-	const medals = ['🥇', '🥈', '🥉'];
-	// Hauteur relative des marches (en % de l'espace libre sous les noms)
-	const podiumHeights: Record<number, number> = { 1: 100, 2: 72, 3: 50 };
-	const stepHeight = (rank: number) => podiumHeights[rank] ?? 35;
+	$: players = game?.players ?? [];
+	$: colors = Object.fromEntries(
+		players.map((p, i) => [p.id, PLAYER_COLORS[i % PLAYER_COLORS.length] ?? '#888'])
+	) as Record<number, string>;
+	$: ranking = rankPlayers(players);
+	$: finished = isFinished(game);
 
-	// Lignes à plat : cases + sous-total par groupe
-	type Row =
-		| { kind: 'cell'; g: number; r: number; name: string; zebra: number }
-		| { kind: 'subtotal'; g: number; name: string };
-	$: rows = (state?.groups ?? []).flatMap((group, g) => [
-		...group.rows.map((name, r) => ({ kind: 'cell', g, r, name, zebra: r % 2 }) as Row),
-		{ kind: 'subtotal', g, name: group.name } as Row
-	]);
-	$: playerCount = state?.players.length ?? 0;
-	const zebra = ['rgba(255,255,255,0.06)', 'rgba(0,0,0,0.15)'];
+	// La grille s'élargit avec le nombre de joueurs, le podium prend le reste
+	$: boardShare = Math.min(63, 34 + players.length * 7.5);
+	// Le journal laisse sa place à la liste des joueurs hors podium
+	$: others = Math.max(0, players.length - 3);
+	$: journalSize = others === 0 ? 3 : others <= 2 ? 2 : others <= 4 ? 1 : 0;
+
+	const FACES = { jackpot: 'wow', great: 'happy', good: 'happy', meh: 'meh', sad: 'sad' } as const;
+	let face: 'idle' | 'happy' | 'wow' | 'meh' | 'sad' = 'idle';
+	$: face = !current ? 'idle' : current.kind === 'score' ? FACES[current.mood] : 'happy';
+	$: spotlight =
+		!!current &&
+		(current.kind === 'final' || (current.kind === 'score' && current.mood === 'jackpot'));
 </script>
 
 <svelte:head>
 	<title>Yams · TV</title>
+	<link rel="preconnect" href="https://fonts.googleapis.com" />
+	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
+	<link href="https://fonts.googleapis.com/css2?family=Lilita+One&display=swap" rel="stylesheet" />
 </svelte:head>
 
-<div
-	class="yamBackground fixed inset-0 overflow-hidden bg-red-800 bg-cover font-poppins text-white"
-	style="font-size: 1.6vh;"
->
-	{#if !state || state.players.length === 0}
-		<div class="flex h-full flex-col items-center justify-center gap-[3vh]" in:fade>
-			<img
-				src="https://cdn-icons-png.flaticon.com/512/8027/8027947.png"
-				alt="Logo du yam"
-				class="w-[18vh] animate-bounce drop-shadow"
-			/>
-			<div class="text-[6vh] font-bold">Cosquer’Yams !</div>
-			{#if code && !connected}
-				<div class="mt-[2vh] text-center text-[2.8vh] text-white/70">
-					Sur le téléphone : <b>📺 TV</b>, puis saisis le code
-				</div>
-				<div
-					class="rounded-[2vh] bg-black/25 px-[4vh] py-[1.5vh] text-[14vh] font-black leading-none tracking-[0.15em] shadow-2xl"
-				>
-					{code}
-				</div>
-			{:else}
-				<div class="text-[2.6vh] text-white/60">
-					{connected ? 'En attente des joueurs…' : 'En attente de la partie…'}
-				</div>
-			{/if}
-		</div>
-	{:else}
-		<div class="grid h-full grid-cols-[minmax(0,62fr)_minmax(0,38fr)] gap-[3vw] px-[4vw] py-[4vh]">
-			<!-- GRILLE -->
-			<div
-				class="grid min-h-0 overflow-hidden rounded-[1.4vh] bg-black/10 shadow-2xl"
-				style={`grid-template-columns: minmax(0, 1.5fr) repeat(${playerCount}, minmax(0, 1fr)); grid-template-rows: auto repeat(${rows.length}, minmax(0, 1fr));`}
-			>
-				<!-- En-tête -->
-				<div class="flex items-end px-[1vw] pb-[1vh] text-[2.4vh] font-bold leading-tight">
-					{state.title}
-				</div>
-				{#each state.players as player (player.id)}
-					{@const isLeader = player.score === leaderScore && leaderScore > 0}
-					<div class="flex min-w-0 flex-col items-center justify-end gap-[0.6vh] px-[0.3vw] py-[1vh]">
-						<div class="h-[2.6vh] text-[2.4vh] leading-none">{isLeader ? '👑' : ''}</div>
-						{#key player.score}
-							<div
-								class={cn(
-									'rounded-[0.8vh] px-[0.8vw] py-[0.4vh] text-[3vh] font-bold leading-none',
-									isLeader ? 'bg-yellow-400 text-red-900' : 'bg-black/20'
-								)}
-								in:fly={{ y: 15 }}
-							>
-								{player.score}
-							</div>
-						{/key}
-						<div
-							class="w-full truncate text-center text-[2.1vh] font-semibold"
-							style="text-shadow: 1px 1px 2px rgba(0,0,0,50%);"
-						>
-							{player.name}
-						</div>
-					</div>
-				{/each}
-
-				<!-- Lignes -->
-				{#each rows as row}
-					{#if row.kind === 'cell'}
-						<div
-							class="flex min-h-0 items-center truncate border-b border-r border-black/[.15] px-[1vw] text-[2.1vh] font-semibold"
-							style={`background-color: ${zebra[row.zebra]}`}
-						>
-							{row.name}
-						</div>
-						{#each state.players as player (player.id)}
-							{@const cell = player.groups[row.g]?.cells[row.r]}
-							<div
-								class="flex min-h-0 items-center justify-center border-b border-r border-black/[.15]"
-								style={`background-color: ${zebra[row.zebra]}`}
-							>
-								{#if cell}
-									{#key `${cell.score}-${cell.done}`}
-										<div in:fly={{ y: 12 }} class="flex items-center justify-center">
-											{#if cell.done && cell.score > 0}
-												<span
-													class={cn(
-														'text-[2.6vh] font-bold',
-														!cell.editable && 'text-green-400'
-													)}
-													style="text-shadow: 1px 1px 2px rgba(0,0,0,70%);"
-												>
-													{cell.score}
-												</span>
-											{:else if cell.editable && !cell.done}
-												<span
-													class="block h-[1.4vh] w-[1.4vh] rounded-full border border-green-400/60 bg-green-700/50"
-												></span>
-											{:else if cell.editable}
-												<span class="text-[2.2vh] font-bold opacity-30">✕</span>
-											{/if}
-										</div>
-									{/key}
-								{/if}
-							</div>
-						{/each}
-					{:else}
-						<div class="flex min-h-0 items-center truncate px-[1vw] text-[1.6vh] text-white/40">
-							{row.name}
-						</div>
-						{#each state.players as player (player.id)}
-							{@const subtotal = player.groups[row.g]?.subtotal ?? 0}
-							<div class="flex min-h-0 items-center justify-center text-[2vh] font-semibold text-white/50">
-								{subtotal > 0 ? subtotal : ''}
-							</div>
-						{/each}
-					{/if}
-				{/each}
+<div class="tv">
+	{#if game && players.length}
+		<header class="topbar">
+			<div class="brand">
+				<span class="logo"><DiceMascot mood={face} /></span>
+				<span class="title">Cosquer’Yams</span>
+				<span class="pill mode">{game.title}</span>
 			</div>
+			{#if code}
+				<span class="pill">📺 {code}</span>
+			{/if}
+		</header>
 
-			<!-- PODIUM + CLASSEMENT -->
-			<div
-				class="grid min-h-0 gap-[3vh]"
-				style={`grid-template-rows: auto minmax(0, 60fr)${
-					others.length ? ` minmax(0, ${Math.min(others.length * 10, 45)}fr)` : ''
-				};`}
-			>
-				<div class="text-center text-[4.5vh] font-bold leading-none drop-shadow">Classement</div>
-
-				<div class="flex min-h-0 items-end justify-center gap-[1vw]">
-					{#each podium as player (player.id)}
-						<div
-							class="flex h-full w-1/3 min-w-0 flex-col items-center"
-							animate:flip={{ duration: 600 }}
-						>
-							<div style={`flex: ${100 - stepHeight(player.rank)} 1 0`}></div>
-							<div class="text-[5.5vh] leading-none">{medals[player.rank - 1] ?? ''}</div>
-							<div
-								class="mt-[0.8vh] w-full truncate text-center text-[2.8vh] font-bold"
-								style="text-shadow: 1px 1px 3px rgba(0,0,0,60%);"
-							>
-								{player.name}
-							</div>
-							{#key player.score}
-								<div class="text-[4vh] font-bold leading-tight" in:fly={{ y: 15 }}>
-									{player.score}
-								</div>
-							{/key}
-							<div
-								class={cn(
-									'mt-[1vh] flex w-full flex-col items-center justify-start rounded-t-[1.2vh] pt-[2vh] shadow-2xl transition-all duration-700',
-									player.rank === 1
-										? 'bg-gradient-to-b from-yellow-300 to-yellow-600 text-red-900'
-										: player.rank === 2
-										? 'bg-gradient-to-b from-gray-100 to-gray-400 text-red-900'
-										: player.rank === 3
-										? 'bg-gradient-to-b from-orange-300 to-orange-700 text-red-950'
-										: 'bg-black/20'
-								)}
-								style={`flex: ${stepHeight(player.rank)} 1 0; min-height: 0;`}
-							>
-								<div class="text-[7vh] font-black leading-none opacity-80">{player.rank}</div>
-								<div class="mt-auto w-[80%] pb-[2vh]">
-									<div class="h-[0.8vh] overflow-hidden rounded-full bg-black/20">
-										<div
-											class="h-full rounded-full bg-white/70 transition-all duration-700"
-											style={`width: ${Math.round(player.progress * 100)}%`}
-										></div>
-									</div>
-								</div>
-							</div>
-						</div>
+		<main
+			class="table"
+			style="grid-template-columns: minmax(0, {boardShare}fr) minmax(0, {100 - boardShare}fr);"
+		>
+			{#key gameKey}
+				<TvBoard {game} {ranking} {colors} {recent} />
+				<aside class="side">
+					<TvRanking {ranking} {colors} {moves} {finished} />
+					{#if journalSize}
+						<TvJournal entries={journal} size={journalSize} />
+					{/if}
+				</aside>
+			{/key}
+		</main>
+	{:else}
+		<div class="lobby" in:fade>
+			<span class="lobby-mascot"><DiceMascot mood="idle" /></span>
+			<h1 class="lobby-title">Cosquer’Yams</h1>
+			{#if code && !connected}
+				<p class="hint">Sur le téléphone, touche <b>📺 TV</b> puis saisis ce code</p>
+				<div class="tiles">
+					{#each code.split('') as letter}
+						<span class="tile">{letter}</span>
 					{/each}
 				</div>
+			{:else}
+				<p class="hint">
+					{connected ? 'La table est prête… en attente des joueurs' : 'En attente de la partie…'}
+				</p>
+				{#if code}<span class="pill">📺 {code}</span>{/if}
+			{/if}
+		</div>
+	{/if}
 
-				{#if others.length > 0}
-					<div class="flex min-h-0 flex-col justify-start gap-[1vh]">
-						{#each others as player (player.id)}
-							<div
-								class="flex max-h-[7vh] min-h-0 flex-1 items-center gap-[1vw] overflow-hidden rounded-[1vh] bg-black/20 px-[1.2vw]"
-								animate:flip={{ duration: 600 }}
-							>
-								<div class="w-[3vh] text-[2.6vh] font-bold text-white/60">{player.rank}</div>
-								<div class="flex-1 truncate text-[2.4vh] font-semibold">{player.name}</div>
-								{#key player.score}
-									<div class="text-[2.8vh] font-bold" in:fly={{ y: 10 }}>{player.score}</div>
-								{/key}
-							</div>
-						{/each}
-					</div>
-				{/if}
-			</div>
-		</div>
+	{#if spotlight}
+		<div class="dim" transition:fade={{ duration: 400 }}></div>
 	{/if}
-	{#if code && state && state.players.length > 0}
-		<div class="absolute bottom-[1vh] right-[1.5vw] text-[1.6vh] font-semibold text-white/40">
-			📺 {code}
-		</div>
-	{/if}
+	<div class="fx"><TvFireworks bind:this={fx} /></div>
+	<div class="stage">
+		{#if current}
+			{#key current.uid}
+				<TvEventBanner event={current} {colors} />
+			{/key}
+		{/if}
+	</div>
+	<div class="frame"></div>
 </div>
+
+<style>
+	.tv {
+		--gold: #f6c453;
+		--cream: #fff4d6;
+		--display: 'Lilita One', 'Poppins', sans-serif;
+		position: fixed;
+		inset: 0;
+		overflow: hidden;
+		/* Lampe au-dessus de la table, bords dans la pénombre, feutrine */
+		background: radial-gradient(
+				ellipse 75% 65% at 50% 40%,
+				rgba(255, 233, 160, 0.22),
+				rgba(255, 233, 160, 0) 62%
+			),
+			radial-gradient(ellipse 120% 110% at 50% 45%, rgba(0, 0, 0, 0) 48%, rgba(0, 0, 0, 0.62) 100%),
+			url('/yam-texture.jpg');
+		font-family: 'Poppins', sans-serif;
+		color: #fff8e7;
+	}
+	/* Bord en bois de la table, liseré en laiton */
+	.frame {
+		position: absolute;
+		inset: 0;
+		z-index: 40;
+		border: 1.5vh solid;
+		border-image: linear-gradient(
+				135deg,
+				#7b4a22 0%,
+				#4a2913 22%,
+				#8b5a2b 45%,
+				#55301a 68%,
+				#7b4a22 100%
+			)
+			1;
+		box-shadow:
+			inset 0 0 0 0.35vh rgba(246, 196, 83, 0.6),
+			inset 0 0 5vh 1vh rgba(0, 0, 0, 0.45);
+		pointer-events: none;
+	}
+
+	.topbar {
+		position: absolute;
+		top: 3.5vh;
+		right: 3.4vw;
+		left: 3.4vw;
+		display: flex;
+		height: 7vh;
+		align-items: center;
+		justify-content: space-between;
+	}
+	.brand {
+		display: flex;
+		align-items: center;
+		gap: 1vw;
+	}
+	.logo {
+		width: 7.4vh;
+		height: 7.4vh;
+	}
+	.title,
+	.lobby-title {
+		background: linear-gradient(180deg, #fff3b0 0%, #f6c453 55%, #e0961a 100%);
+		-webkit-background-clip: text;
+		background-clip: text;
+		font-family: var(--display);
+		font-weight: 400;
+		line-height: 1.1;
+		color: transparent;
+		filter: drop-shadow(0 0.35vh 0 rgba(60, 30, 5, 0.85))
+			drop-shadow(0 0.8vh 1.2vh rgba(0, 0, 0, 0.45));
+	}
+	.title {
+		font-size: 5.2vh;
+	}
+	.pill {
+		border: 0.2vh solid rgba(246, 196, 83, 0.45);
+		border-radius: 3vh;
+		background: rgba(2, 28, 15, 0.6);
+		padding: 0.6vh 1.2vw;
+		font-size: 2vh;
+		font-weight: 600;
+		letter-spacing: 0.06em;
+		color: var(--cream);
+	}
+	.pill.mode {
+		margin-left: 0.4vw;
+	}
+
+	.table {
+		position: absolute;
+		top: 12.1vh;
+		right: 3.4vw;
+		bottom: 3.5vh;
+		left: 3.4vw;
+		display: grid;
+		gap: 2.2vw;
+	}
+	.side {
+		display: flex;
+		min-height: 0;
+		flex-direction: column;
+		gap: 1.8vh;
+	}
+
+	/* Écran d'attente */
+	.lobby {
+		display: flex;
+		height: 100%;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 2.4vh;
+	}
+	.lobby-mascot {
+		width: 24vh;
+		height: 24vh;
+	}
+	.lobby-title {
+		margin: 0;
+		font-size: 10vh;
+	}
+	.hint {
+		margin: 0;
+		font-size: 3.2vh;
+		color: rgba(255, 244, 214, 0.85);
+	}
+	.hint b {
+		color: #fff;
+	}
+	.tiles {
+		display: flex;
+		gap: 1.6vh;
+		margin-top: 1vh;
+	}
+	.tile {
+		display: grid;
+		width: 13vh;
+		height: 15vh;
+		place-items: center;
+		border-radius: 2.2vh;
+		background: linear-gradient(180deg, #fffdf6 0%, #ece2ca 100%);
+		box-shadow:
+			0 1vh 0 #b9aa88,
+			0 2.2vh 3.5vh rgba(0, 0, 0, 0.5);
+		font-family: var(--display);
+		font-size: 10.5vh;
+		line-height: 1;
+		color: #3a2716;
+	}
+
+	/* Effets et bandeaux, au-dessus de la table */
+	.dim {
+		position: absolute;
+		inset: 0;
+		z-index: 10;
+		background: rgba(0, 0, 0, 0.55);
+	}
+	.fx {
+		position: absolute;
+		inset: 0;
+		z-index: 20;
+		pointer-events: none;
+	}
+	.stage {
+		position: absolute;
+		inset: 0;
+		z-index: 30;
+		display: grid;
+		place-items: center;
+		pointer-events: none;
+	}
+	.stage > :global(*) {
+		grid-area: 1 / 1;
+	}
+</style>

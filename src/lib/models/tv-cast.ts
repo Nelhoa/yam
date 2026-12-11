@@ -22,9 +22,12 @@ export type TvPlayer = {
 	progress: number;
 	groups: { subtotal: number; cells: TvCell[] }[];
 };
+/** min/max = valeurs possibles d'une case à remplir (absents pour une case calculée : bonus…) */
+export type TvRow = { name: string; min?: number; max?: number };
 export type TvState = {
+	gameId?: number;
 	title: string;
-	groups: { name: string; rows: string[] }[];
+	groups: { name: string; rows: TvRow[] }[];
 	players: TvPlayer[];
 } | null;
 export type TvMessage = { type: 'state'; state: TvState } | { type: 'hello' };
@@ -43,10 +46,16 @@ let client: SupabaseClient | undefined;
 
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sans 0/O, 1/I/L
 export function randomCode() {
-	return Array.from({ length: 4 }, () => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]).join('');
+	return Array.from(
+		{ length: 4 },
+		() => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]
+	).join('');
 }
 export function normalizeCode(code: string) {
-	return code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+	return code
+		.toUpperCase()
+		.replace(/[^A-Z0-9]/g, '')
+		.slice(0, 4);
 }
 
 /** Ouvre le canal éphémère d'un code. Utilisé par le téléphone et par la TV. */
@@ -131,7 +140,8 @@ function getRequest() {
 }
 
 /** Cast direct seulement sur Chrome ordinateur (Android ne sait pas caster une page web). */
-export const canCast = browser && !!getRequest() && !/Android|iPhone|iPad/i.test(navigator.userAgent);
+export const canCast =
+	browser && !!getRequest() && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 
 function attach(conn: PresentationConnectionLike) {
 	connection = conn;
@@ -196,10 +206,19 @@ function send(message: TvMessage) {
 function buildState(game: Game): TvState {
 	const grids = get(game.grids);
 	return {
+		gameId: game.id,
 		title: game.builderTitle,
 		groups: (grids[0]?.cellsGroups ?? []).map((group) => ({
 			name: group.name,
-			rows: group.cells.map((cell) => cell.name)
+			rows: group.cells.map((cell) =>
+				cell instanceof CellEditable
+					? {
+							name: cell.name.trim(),
+							min: Math.min(...cell.autorisedValues),
+							max: Math.max(...cell.autorisedValues)
+					  }
+					: { name: cell.name.trim() }
+			)
 		})),
 		players: grids.map((grid) => ({
 			id: grid.id,
